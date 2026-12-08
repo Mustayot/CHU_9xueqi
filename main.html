@@ -2218,7 +2218,7 @@
 					<p>长安大学第二课堂拓展筛选工具</p>
 				</div>
 			</div>
-			<button id="accountButton" class="account" type="button" title="未登录，当前使用本地数据">本地</button>
+			<button id="accountButton" class="account" type="button" title="未登录，请先登录">本地</button>
 		</header>
 
 		<main id="loginView">
@@ -2233,7 +2233,7 @@
 							<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
 							<path d="m9 12 2 2 4-4"></path>
 						</svg>
-						<span>账号密码仅用于登录官网拉取活动。勾选“记住密码并自动登录”时，账号密码仅保存在本机浏览器。</span>
+						<span>账号密码仅用于登录官网拉取活动。勾选“记住账号（不保存密码）”时，仅账号保存在本机浏览器；密码不保存。</span>
 					</div>
 					<form id="loginForm">
 						<div class="field">
@@ -2264,8 +2264,8 @@
 							</div>
 						</div>
 						<label class="login-remember">
-							<input id="rememberLogin" type="checkbox" checked>
-							记住密码并自动登录
+							<input id="rememberLogin" type="checkbox">
+							记住账号（不保存密码）
 						</label>
 						<p class="login-help">忘记密码请去官网修改；请勿频繁输入错误密码，否则会被官方冻结30分钟</p>
 						<button id="loginButton" class="primary-button" type="submit">登录并加载活动</button>
@@ -2701,7 +2701,8 @@
 		const SEEN_ACTIVITY_KEY = "ca-activity-filter-seen-v1";
 		const ACTIVITY_STORE_KEY = "ca-activity-filter-store-v1";
 		const ICS_CACHE_KEY = "ca-activity-filter-ics-v1";
-		const CACHE_TTL = 10 * 60 * 1000;
+		const REMEMBERED_ACCOUNT_KEY = "ca-activity-filter-remembered-account-v2";
+		const ACCOUNT_CACHE_PREFIX = "ca-activity-filter-account-v2:";
 		const UPDATE_INTERVAL = 60 * 60 * 1000;
 		const EXPIRED_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 		const CAMPUS_ADDRESS_RULES = window.CAMPUS_ADDRESS_RULES;
@@ -2808,8 +2809,9 @@
 			filters: defaultFilters()
 		};
 
-		state.favoriteIds = loadFavoriteIds();
-		let authRecoveryPromise = null;
+		let authEpoch = 0;
+		let authController = new AbortController();
+		let accountScope = null;
 
 		const $ = (id) => document.getElementById(id);
 		const elements = {
@@ -3044,7 +3046,8 @@
 
 		function loadFavoriteIds() {
 			try {
-				const stored = JSON.parse(localStorage.getItem(FAVORITES_KEY) || "[]");
+				if (!accountScope) return new Set();
+				const stored = JSON.parse(localStorage.getItem(accountKey("favorites")) || "[]");
 				return new Set(Array.isArray(stored) ? stored.map(String) : []);
 			} catch {
 				return new Set();
@@ -3053,7 +3056,8 @@
 
 		function saveFavoriteIds() {
 			try {
-				localStorage.setItem(FAVORITES_KEY, JSON.stringify([...state.favoriteIds]));
+				if (!accountScope) return;
+				localStorage.setItem(accountKey("favorites"), JSON.stringify([...state.favoriteIds]));
 			} catch {
 				toast("浏览器无法保存收藏");
 			}
@@ -3068,6 +3072,7 @@
 		}
 
 		function toggleFavorite(activityId) {
+			if (!accountScope) return;
 			const id = String(activityId);
 			if (state.favoriteIds.has(id)) {
 				state.favoriteIds.delete(id);
@@ -3610,7 +3615,8 @@
 
 		function loadCachedIcs() {
 			try {
-				const cached = JSON.parse(localStorage.getItem(ICS_CACHE_KEY) || "null");
+				if (!accountScope) return;
+				const cached = JSON.parse(localStorage.getItem(accountKey("ics")) || "null");
 				if (!cached || !Array.isArray(cached.events)) return;
 				state.scheduleEvents = cached.events
 					.filter((event) =>
@@ -3633,7 +3639,8 @@
 		}
 
 		function saveIcsCache() {
-			localStorage.setItem(ICS_CACHE_KEY, JSON.stringify({
+			if (!accountScope) return;
+			localStorage.setItem(accountKey("ics"), JSON.stringify({
 				events: state.scheduleEvents,
 				fileName: state.scheduleFileName
 			}));
@@ -3642,7 +3649,11 @@
 		async function importIcsFile(file) {
 			if (!file) return;
 			if (file.size > 10 * 1024 * 1024) throw new Error("日历文件超过10MB");
-			const events = parseIcsCalendar(await file.text());
+			const epoch = authEpoch;
+			if (!accountScope) throw new Error("请先登录");
+			const text = await file.text();
+			assertCurrentAuth(epoch);
+			const events = parseIcsCalendar(text);
 			if (!events.length) throw new Error("日历文件中没有可用日程");
 			state.scheduleEvents = events;
 			state.scheduleFileName = file.name || "";
@@ -3652,10 +3663,11 @@
 		}
 
 		function clearIcsSchedule() {
+			if (!accountScope) return;
 			state.scheduleEvents = [];
 			state.scheduleFileName = "";
 			state.filters.scheduleClear = false;
-			localStorage.removeItem(ICS_CACHE_KEY);
+			localStorage.removeItem(accountKey("ics"));
 			updateIcsUi();
 			syncOneClickState();
 			render();
@@ -3732,43 +3744,72 @@
 			elements.exportButton.disabled = on || state.activities.length === 0;
 		}
 
-		function readLoginCredentials() {
+		function removeStorage(storage, key) {
+			try { storage().removeItem(key); } catch { /* Storage may be unavailable. */ }
+		}
+
+		function migrateLegacyStorage() {
+			// Legacy snapshots have no trustworthy ownership binding. Never restore them.
 			try {
-				const saved = JSON.parse(localStorage.getItem(LOGIN_CREDENTIALS_KEY) || "null");
-				return saved && typeof saved === "object" ? saved : null;
-			} catch {
-				return null;
+				const raw = localStorage.getItem(LOGIN_CREDENTIALS_KEY);
+				if (raw !== null) {
+					localStorage.removeItem(LOGIN_CREDENTIALS_KEY);
+					try {
+						const saved = JSON.parse(raw);
+						if (saved?.enabled === true && typeof saved.account === "string") {
+							saveRememberedAccount(saved.account, true);
+						}
+					} catch { /* Invalid legacy credentials are discarded. */ }
+				}
+			} catch { /* Do not restore credentials from unavailable storage. */ }
+			for (const key of [TOKEN_KEY, FAVORITES_KEY, ICS_CACHE_KEY, CACHE_KEY]) {
+				removeStorage(() => localStorage, key);
+			}
+			try {
+				for (let index = localStorage.length - 1; index >= 0; index -= 1) {
+					const key = localStorage.key(index);
+					if (key?.startsWith(`${ACTIVITY_STORE_KEY}:`) || key?.startsWith(`${SEEN_ACTIVITY_KEY}:`)) {
+						localStorage.removeItem(key);
+					}
+				}
+			} catch { /* Unmigrated legacy keys are never read. */ }
+			for (const key of [LOGIN_CREDENTIALS_KEY, CACHE_KEY, FAVORITES_KEY, ICS_CACHE_KEY]) {
+				removeStorage(() => sessionStorage, key);
 			}
 		}
 
-		function rememberedLoginEnabled() {
-			return readLoginCredentials()?.enabled !== false;
-		}
-
-		function rememberedCredentials() {
-			const saved = readLoginCredentials();
-			return saved?.enabled === true && saved.account && saved.password ? saved : null;
-		}
-
-		function saveRememberedLogin(account, password, enabled) {
+		function saveRememberedAccount(account, enabled) {
 			try {
-				localStorage.setItem(LOGIN_CREDENTIALS_KEY, JSON.stringify({
-					enabled,
-					account,
-					...(enabled && password ? { password } : {})
-				}));
-			} catch {
-				// A blocked storage area should not prevent this login.
-			}
+				if (enabled && account) localStorage.setItem(REMEMBERED_ACCOUNT_KEY, account);
+				else localStorage.removeItem(REMEMBERED_ACCOUNT_KEY);
+			} catch { /* Remembering an account is optional. */ }
 		}
 
 		function applyRememberedLoginForm() {
-			const saved = readLoginCredentials();
-			elements.rememberLogin.checked = saved?.enabled !== false;
-			if (saved?.account) elements.accountInput.value = String(saved.account);
-			if (saved?.enabled === true && saved.password) {
-				elements.passwordInput.value = String(saved.password);
+			let account = "";
+			try { account = localStorage.getItem(REMEMBERED_ACCOUNT_KEY) || ""; } catch { /* Optional. */ }
+			elements.rememberLogin.checked = Boolean(account);
+			elements.accountInput.value = account;
+			elements.passwordInput.value = "";
+		}
+
+		function assertCurrentAuth(epoch) {
+			if (epoch !== authEpoch) throw new DOMException("Session changed", "AbortError");
+		}
+
+		function accountKey(kind) {
+			if (!accountScope) throw new Error("No authenticated account");
+			return `${ACCOUNT_CACHE_PREFIX}${encodeURIComponent(accountScope)}:${kind}`;
+		}
+
+		function identityScope(user) {
+			for (const field of ["id", "code"]) {
+				const value = user?.[field];
+				if ((typeof value === "string" && value.trim()) || (typeof value === "number" && Number.isFinite(value))) {
+					return JSON.stringify([SCHOOL_CODE, field, String(value)]);
+				}
 			}
+			throw new Error("无法确认登录账号，请重新登录");
 		}
 
 		async function readResponse(response) {
@@ -3796,7 +3837,7 @@
 			}
 		}
 
-		async function loginWithPassword(account, password) {
+		async function loginWithPassword(account, password, signal = authController.signal) {
 			const body = new URLSearchParams();
 			body.set("params", JSON.stringify({
 				schoolCode: SCHOOL_CODE,
@@ -3808,7 +3849,8 @@
 				method: "POST",
 				headers: { "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
 				body: body.toString(),
-				cache: "no-store"
+				cache: "no-store",
+				signal
 			});
 			const data = await readResponse(response);
 			if (data.code !== 0) {
@@ -3820,6 +3862,8 @@
 		}
 
 		async function apiRequest(path, params, requireAuth = true, options = {}) {
+			const epoch = authEpoch;
+			if (requireAuth && !state.token) throw new Error("请先登录");
 			const url = new URL(path.replace(/^\//, ""), API_ROOT);
 			if (params !== null && params !== undefined) {
 				url.searchParams.set("params", JSON.stringify(params));
@@ -3831,10 +3875,12 @@
 			const response = await fetchApi(url.href, {
 				headers,
 				cache: "no-store",
-				signal: options.signal
+				signal: options.signal ? AbortSignal.any([authController.signal, options.signal]) : authController.signal
 			});
 			const data = await readResponse(response);
+			assertCurrentAuth(epoch);
 			if (data.code === 10001) {
+				if (state.isLogin) handleAuthExpired();
 				const error = new Error("登录已失效，请重新登录");
 				error.authExpired = true;
 				throw error;
@@ -3854,110 +3900,150 @@
 			elements.accountButton.textContent = loggedIn && name ? name : "本地";
 			elements.accountButton.title = loggedIn
 				? `${name || "本地"}，点击退出登录`
-				: "未登录，当前使用本地数据";
+				: "未登录，请先登录";
 			elements.welcomeLine.textContent = [name, college].filter(Boolean).join(" · ");
 		}
 
 		async function enterApp({ loadAfterLogin = true } = {}) {
+			const epoch = authEpoch;
+			await loadUser();
+			assertCurrentAuth(epoch);
 			state.isLogin = true;
-			state.loadEpoch += 1;
+			saveToken(state.token);
+			state.favoriteIds = loadFavoriteIds();
+			loadCachedIcs();
+			updateIcsUi();
 			elements.loginView.hidden = true;
 			elements.appView.hidden = false;
 			renderUserIdentity(state.user, true);
 			setLoginMessage("");
-			await loadUser();
-			if (!state.isLogin) return false;
+			render();
 			if (loadAfterLogin) await loadActivities();
-			if (state.isLogin && state.token) startAutoUpdate();
-			else stopAutoUpdate();
+			if (epoch !== authEpoch) return false;
+			startAutoUpdate();
 			return true;
+		}
+
+		async function authenticate(getToken, account = "", remember = false, options = {}) {
+			showLogin();
+			const epoch = authEpoch;
+			if (account) elements.accountInput.value = account;
+			elements.rememberLogin.checked = remember;
+			elements.loginButton.disabled = true;
+			elements.tokenLoginButton.disabled = true;
+			elements.loginButton.textContent = "正在登录……";
+			try {
+				const token = await getToken(authController.signal);
+				assertCurrentAuth(epoch);
+				state.token = token;
+				const entered = await enterApp(options);
+				if (entered && account) saveRememberedAccount(account, remember);
+				return entered;
+			} catch (error) {
+				if (epoch === authEpoch) showLogin(error.message || "登录失败，请稍后重试");
+				return false;
+			} finally {
+				if (epoch === authEpoch) resetLoginButtons();
+			}
+		}
+
+		function resetLoginButtons() {
+			elements.loginButton.disabled = false;
+			elements.tokenLoginButton.disabled = false;
+			elements.loginButton.textContent = "登录并加载活动";
 		}
 
 		async function loginWithForm({ loadAfterLogin = true } = {}) {
 			const account = elements.accountInput.value.trim();
 			const password = elements.passwordInput.value;
-			elements.loginButton.disabled = true;
-			elements.loginButton.textContent = "正在登录……";
-			setLoginMessage("");
-			try {
-				const token = await loginWithPassword(account, password);
-				saveToken(token);
-				saveRememberedLogin(account, password, elements.rememberLogin.checked);
-				elements.passwordInput.value = "";
-				await enterApp({ loadAfterLogin });
-				return true;
-			} catch (error) {
-				setLoginMessage(error.message || "登录失败，请稍后重试");
-				return false;
-			} finally {
-				elements.loginButton.disabled = false;
-				elements.loginButton.textContent = "登录并加载活动";
-			}
-		}
-
-		async function ensureSessionForLazyRequest() {
-			if (state.token) return true;
-			if (!rememberedLoginEnabled() || !rememberedCredentials()) return false;
-			if (authRecoveryPromise) return authRecoveryPromise;
-			authRecoveryPromise = (async () => {
-				const credentials = rememberedCredentials();
-				try {
-					const token = await loginWithPassword(credentials.account, credentials.password);
-					saveToken(token);
-					state.isLogin = true;
-					return true;
-				} catch {
-					return false;
-				}
-			})();
-			try {
-				return await authRecoveryPromise;
-			} finally {
-				authRecoveryPromise = null;
-			}
+			const remember = elements.rememberLogin.checked;
+			return authenticate((signal) => loginWithPassword(account, password, signal), account, remember, { loadAfterLogin });
 		}
 
 		async function loadUser() {
-			try {
-				const user = await apiRequest("student/user/my-info", null);
-				state.user = user || {};
-				state.user.hourUnit = user?.hourUnit || "积分";
-				renderUserIdentity(state.user, true);
-			} catch (error) {
-				if (error.authExpired) {
-					await handleAuthExpired();
-					return;
-				}
-				renderUserIdentity(state.user, state.isLogin);
-			}
+			const epoch = authEpoch;
+			const user = await apiRequest("student/user/my-info", null);
+			assertCurrentAuth(epoch);
+			accountScope = identityScope(user);
+			state.user = { ...user, hourUnit: user.hourUnit || "积分" };
 		}
 
-		async function handleAuthExpired() {
-			clearToken();
-			showLogin("登录已失效，正在自动重新登录……");
-			if (!rememberedLoginEnabled() || !rememberedCredentials()) return;
-			await loginWithForm();
+		function handleAuthExpired() {
+			showLogin("登录已失效，请重新登录");
+		}
+
+		function logout() {
+			// Explicit logout also forgets the account hint; expiry does not.
+			saveRememberedAccount("", false);
+			showLogin("已退出登录");
 		}
 
 		function showLogin(message = "") {
+			authEpoch += 1;
+			authController.abort();
+			authController = new AbortController();
+			accountScope = null;
+			clearToken();
 			stopAutoUpdate();
+			window.clearTimeout(searchTimer);
+			window.clearTimeout(toastTimer);
+			lastAutoUpdateAttemptAt = 0;
+			lastManualRefreshAt = 0;
 			state.isLogin = false;
 			state.loadEpoch += 1;
+			state.user = null;
 			state.activities = [];
-			state.detailMap.clear();
-			state.detailErrors.clear();
-			state.announcementPromises.clear();
-			state.announcementErrors.clear();
+			for (const collection of [state.detailMap, state.detailErrors, state.announcementPromises,
+				state.announcementErrors, state.departmentMap, state.conflictMap, state.favoriteIds,
+				state.newIds, state.openIds, state.initialLoadIds]) collection.clear();
+			state.conflictSignature = "";
+			state.scrollTargetId = "";
+			state.scrollTargetUntil = 0;
+			state.scrollTargetClamped = false;
+			state.scheduleEvents = [];
+			state.scheduleFileName = "";
+			state.lastUpdateAt = 0;
+			state.loadingDetails = false;
+			state.loadPhase = "complete";
+			state.ongoingOpen = true;
+			state.longOpen = true;
+			state.searchScope = "full";
+			elements.searchScope.value = "full";
+			elements.searchInput.value = "";
+			elements.clearSearch.hidden = true;
+			for (const dialog of [elements.filterDialog, elements.endedDialog, elements.clearExpiredDialog,
+				elements.officialDialog, elements.attachmentDialog]) {
+				if (dialog.open) dialog.close();
+				dialog.classList.remove("closing");
+			}
+			elements.endedDialogBody.replaceChildren();
+			elements.clearExpiredMessage.textContent = "";
+			elements.clearExpiredCount.textContent = "";
+			elements.officialOptions.replaceChildren();
+			elements.attachmentFrame.src = "about:blank";
+			elements.attachmentImage.removeAttribute("src");
+			elements.attachmentDialogTitle.textContent = "附件预览";
+			elements.attachmentDialogTitle.removeAttribute("title");
+			elements.downloadAttachmentButton.removeAttribute("href");
+			elements.downloadAttachmentButton.removeAttribute("download");
+			elements.detailProgress.textContent = "";
+			elements.tokenInput.value = "";
+			elements.passwordInput.type = "password";
+			elements.togglePassword.setAttribute("aria-label", "显示密码");
+			elements.importInput.value = "";
+			elements.icsInput.value = "";
+			elements.importButton.disabled = false;
+			elements.icsImportButton.disabled = false;
+			elements.toast.textContent = "";
+			elements.toast.classList.remove("show");
 			elements.appView.hidden = true;
 			elements.loginView.hidden = false;
-			renderUserIdentity(state.user, false);
-			const saved = readLoginCredentials();
-			elements.rememberLogin.checked = saved?.enabled !== false;
-			if (saved?.account) elements.accountInput.value = String(saved.account);
-			elements.passwordInput.value = saved?.enabled === true && saved.password
-				? String(saved.password)
-				: "";
+			renderUserIdentity(null, false);
+			applyRememberedLoginForm();
+			resetLoginButtons();
 			setLoading(false);
+			updateIcsUi();
+			resetFilters();
 			setLoginMessage(message);
 		}
 
@@ -3968,63 +4054,22 @@
 			} catch {
 				toast("浏览器不允许保存登录状态，本次仍可使用");
 			}
-			try {
-				localStorage.removeItem(TOKEN_KEY);
-			} catch {
-				// Legacy storage cleanup is best effort.
-			}
+			removeStorage(() => localStorage, TOKEN_KEY);
 		}
 
 		function readStoredToken() {
-			let sessionToken = "";
-			try {
-				sessionToken = sessionStorage.getItem(TOKEN_KEY) || "";
-			} catch {
-				sessionToken = "";
-			}
-			if (sessionToken) return sessionToken;
-			let legacyToken = "";
-			try {
-				legacyToken = localStorage.getItem(TOKEN_KEY) || "";
-			} catch {
-				legacyToken = "";
-			}
-			if (legacyToken) {
-				try {
-					sessionStorage.setItem(TOKEN_KEY, legacyToken);
-				} catch {
-					// Continue with the legacy value for this session.
-				}
-				try {
-					localStorage.removeItem(TOKEN_KEY);
-				} catch {
-					// Legacy storage cleanup is best effort.
-				}
-			}
-			return legacyToken;
+			try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch { return ""; }
 		}
 
 		function clearToken() {
 			state.token = "";
-			try {
-				sessionStorage.removeItem(TOKEN_KEY);
-			} catch {
-				// Ignore storage restrictions.
-			}
-			try {
-				localStorage.removeItem(TOKEN_KEY);
-			} catch {
-				// Ignore storage restrictions.
-			}
-			try {
-				sessionStorage.removeItem(CACHE_KEY);
-			} catch {
-				// Ignore storage restrictions.
-			}
+			removeStorage(() => sessionStorage, TOKEN_KEY);
+			removeStorage(() => localStorage, TOKEN_KEY);
+			removeStorage(() => sessionStorage, CACHE_KEY);
 		}
 
 		async function loadActivities(force = false) {
-			if (!state.isLogin || state.loading) return;
+			if (!state.isLogin || !accountScope || state.loading) return;
 			const epoch = ++state.loadEpoch;
 			setLoading(true, "正在读取活动列表……");
 			elements.refreshButton.disabled = true;
@@ -4039,6 +4084,7 @@
 				if (cached) {
 					state.activities = cached.activities;
 					state.detailMap = new Map(cached.details.map((item) => [String(item.id), item]));
+					state.lastUpdateAt = Number(cached.updatedAt || cached.savedAt || 0);
 					render();
 				}
 				const lastUpdateAt = cached?.updatedAt || cached?.savedAt || 0;
@@ -4098,9 +4144,9 @@
 
 				setLoading(true, "正在读取更多活动列表……");
 				const remainingResult = await remainingTask;
+				if (epoch !== state.loadEpoch) return;
 				if (remainingResult.error) throw remainingResult.error;
 				const remainingRows = remainingResult.rows;
-				if (epoch !== state.loadEpoch) return;
 				const rows = [...firstRows, ...remainingRows];
 				const uniqueRows = mergeActivityRows(rows, cached?.activities || []);
 				state.newIds = new Set(
@@ -4135,10 +4181,7 @@
 				writeCache();
 				render();
 			} catch (error) {
-				if (error.authExpired) {
-					await handleAuthExpired();
-					return;
-				}
+				if (epoch !== state.loadEpoch) return;
 				toast(error.message || "活动加载失败");
 				if (state.activities.length === 0) {
 					elements.activityList.innerHTML = emptyStateHtml(
@@ -4261,10 +4304,12 @@
 		}
 
 		async function fetchDepartments() {
+			const epoch = authEpoch;
 			try {
 				const departments = await apiRequest("organization/department", {
 					nature: "1,2,3,4,7,19"
 				});
+				if (epoch !== authEpoch) return;
 				if (Array.isArray(departments)) {
 					departments.forEach((department) => {
 						if (department?.id !== undefined) {
@@ -4278,6 +4323,7 @@
 		}
 
 		async function fetchAnnouncements(activityId) {
+			const epoch = authEpoch;
 			const notices = [];
 			for (let page = 1; page <= 5; page += 1) {
 				const data = await apiRequest("activity/noticeList", {
@@ -4285,6 +4331,7 @@
 					pageSize: 20,
 					activityId: String(activityId)
 				});
+				assertCurrentAuth(epoch);
 				const list = Array.isArray(data?.list) ? data.list : [];
 				notices.push(...list.filter((notice) => asNumber(notice?.is_del) !== 1));
 				if (list.length < 20) break;
@@ -4293,21 +4340,13 @@
 		}
 
 		async function fetchAnnouncementsWithSession(activityId) {
-			const request = () => fetchAnnouncements(activityId);
-			if (!state.token && !(await ensureSessionForLazyRequest())) {
-				throw new Error("当前未登录，请登录后加载公告");
-			}
-			try {
-				return await request();
-			} catch (error) {
-				if (!error.authExpired) throw error;
-				clearToken();
-				if (!(await ensureSessionForLazyRequest())) throw error;
-				return request();
-			}
+			if (!accountScope || !state.token) throw new Error("当前未登录，请登录后加载公告");
+			return fetchAnnouncements(activityId);
 		}
 
 		function loadAnnouncementsLazy(activityId) {
+			if (!accountScope) return;
+			const epoch = authEpoch;
 			const id = String(activityId);
 			const activity = state.detailMap.get(id);
 			if (
@@ -4326,6 +4365,7 @@
 			const promise = (async () => {
 				try {
 					const notices = await fetchAnnouncementsWithSession(id);
+					if (epoch !== authEpoch) return;
 					const latest = state.detailMap.get(id);
 					if (!latest) return;
 					state.detailMap.set(id, {
@@ -4337,15 +4377,15 @@
 					writeCache();
 					refreshActivityDetailsInPlace(id);
 				} catch (error) {
-					if (error.authExpired) {
-						state.announcementErrors.set(id, "自动登录失败，请点击刷新更新");
-						refreshActivityDetailsInPlace(id);
-						return;
-					}
+					if (epoch !== authEpoch) return;
 					state.announcementErrors.set(id, error.message || "公告加载失败");
 					refreshActivityDetailsInPlace(id);
 				}
-			})().finally(() => state.announcementPromises.delete(id));
+			})().finally(() => {
+				if (epoch === authEpoch && state.announcementPromises.get(id) === promise) {
+					state.announcementPromises.delete(id);
+				}
+			});
 			state.announcementPromises.set(id, promise);
 			return promise;
 		}
@@ -4392,8 +4432,10 @@
 		}
 
 		async function fetchDetail(row) {
+			const epoch = authEpoch;
 			const existing = state.detailMap.get(String(row.id));
 			const detail = await apiRequest("activity/detail/participant", { id: String(row.id) });
+			assertCurrentAuth(epoch);
 			return normalizeActivity(
 				row,
 				detail || {},
@@ -4405,6 +4447,7 @@
 		async function loadAllDetails(rows, epoch, frozenIds = new Set()) {
 			state.loadingDetails = true;
 			await fetchDepartments();
+			if (epoch !== state.loadEpoch) return;
 			let completed = 0;
 			let cursor = 0;
 
@@ -4415,9 +4458,11 @@
 					try {
 						if (frozenIds.has(String(row.id))) continue;
 						const detail = await fetchDetail(row);
+						if (epoch !== state.loadEpoch) return;
 						state.detailMap.set(String(row.id), detail);
 						state.detailErrors.delete(String(row.id));
 					} catch (error) {
+						if (epoch !== state.loadEpoch) return;
 						if (error.authExpired) throw error;
 						state.detailErrors.set(String(row.id), error.message || "详情加载失败");
 					} finally {
@@ -4513,124 +4558,35 @@
 			};
 		}
 
-		function cacheSafeUser(user = {}) {
-			const fields = [
-				"id",
-				"code",
-				"name",
-				"collegeName",
-				"collegeId",
-				"grade",
-				"organizationName",
-				"organizationId",
-				"gender",
-				"hourUnit"
-			];
-			return Object.fromEntries(
-				fields
-					.filter((field) => user?.[field] !== undefined && user?.[field] !== null)
-					.map((field) => [field, user[field]])
-			);
-		}
-
-		function activityStoreKey() {
-			const account = state.user?.id ?? state.user?.code ?? "anonymous";
-			return `${ACTIVITY_STORE_KEY}:${account}`;
-		}
-
 		function readCache() {
+			if (!accountScope) return null;
 			try {
-				const persistent = JSON.parse(localStorage.getItem(activityStoreKey()) || "null");
-				if (
-					persistent &&
-					Array.isArray(persistent.activities) &&
-					Array.isArray(persistent.details)
-				) {
-					persistent.user = cacheSafeUser(persistent.user);
-					return persistent;
-				}
-				const cached = JSON.parse(sessionStorage.getItem(CACHE_KEY) || "null");
-				if (!cached || Date.now() - cached.savedAt > CACHE_TTL) return null;
-				if (!Array.isArray(cached.activities) || !Array.isArray(cached.details)) return null;
-				cached.user = cacheSafeUser(cached.user);
+				const cached = JSON.parse(localStorage.getItem(accountKey("activities")) || "null");
+				if (cached?.owner !== accountScope || !Array.isArray(cached.activities) || !Array.isArray(cached.details)) return null;
 				return cached;
 			} catch {
 				return null;
 			}
 		}
 
-		function readLatestActivityCache() {
-			const candidates = [];
-			try {
-				for (let index = 0; index < localStorage.length; index += 1) {
-					const key = localStorage.key(index);
-					if (!key?.startsWith(`${ACTIVITY_STORE_KEY}:`)) continue;
-					const cached = JSON.parse(localStorage.getItem(key) || "null");
-					if (cached && Array.isArray(cached.activities) && Array.isArray(cached.details)) {
-						candidates.push(cached);
-					}
-				}
-				const sessionCached = JSON.parse(sessionStorage.getItem(CACHE_KEY) || "null");
-				if (sessionCached && Array.isArray(sessionCached.activities) && Array.isArray(sessionCached.details)) {
-					candidates.push(sessionCached);
-				}
-			} catch {
-				return null;
-			}
-			const latest = candidates
-				.filter((cached) => cached.activities.length > 0)
-				.sort((first, second) =>
-					Number(second.updatedAt || second.savedAt || 0) -
-					Number(first.updatedAt || first.savedAt || 0)
-				)[0] || null;
-			if (latest) latest.user = cacheSafeUser(latest.user);
-			return latest;
-		}
-
-		function showCachedActivityPreview(cached) {
-			state.activities = cached.activities;
-			state.detailMap = new Map(cached.details.map((item) => [String(item.id), item]));
-			state.user = cached.user || state.user;
-			state.lastUpdateAt = Number(cached.updatedAt || cached.savedAt || 0);
-			state.loadPhase = "complete";
-			state.token = readStoredToken();
-			state.isLogin = Boolean(state.token);
-			elements.loginView.hidden = true;
-			elements.appView.hidden = false;
-			renderUserIdentity(state.user, state.isLogin);
-			render();
-			startAutoUpdate();
-		}
-
 		function writeCache() {
+			if (!accountScope || !state.isLogin) return;
 			const snapshot = {
+				owner: accountScope,
 				savedAt: Date.now(),
 				updatedAt: state.lastUpdateAt,
-				user: cacheSafeUser(state.user),
 				activities: state.activities,
 				details: [...state.detailMap.values()]
 			};
 			try {
-				// shortcut: localStorage may fill after many years; migrate to IndexedDB before it approaches quota.
-				localStorage.setItem(activityStoreKey(), JSON.stringify(snapshot));
-			} catch {
-				// A full quota should not discard the live result.
-			}
-			try {
-				sessionStorage.setItem(CACHE_KEY, JSON.stringify(snapshot));
-			} catch {
-				// Session caching is optional.
-			}
-		}
-
-		function seenActivityKey() {
-			const account = state.user?.id ?? state.user?.code ?? "anonymous";
-			return `${SEEN_ACTIVITY_KEY}:${account}`;
+				localStorage.setItem(accountKey("activities"), JSON.stringify(snapshot));
+			} catch { /* A full quota should not discard the live result. */ }
 		}
 
 		function readSeenActivityIds() {
+			if (!accountScope) return [];
 			try {
-				const ids = JSON.parse(localStorage.getItem(seenActivityKey()) || "[]");
+				const ids = JSON.parse(localStorage.getItem(accountKey("seen")) || "[]");
 				return Array.isArray(ids) ? ids.map(String) : [];
 			} catch {
 				return [];
@@ -4638,11 +4594,10 @@
 		}
 
 		function writeSeenActivityIds(ids) {
+			if (!accountScope) return;
 			try {
-				localStorage.setItem(seenActivityKey(), JSON.stringify([...new Set(ids.map(String))]));
-			} catch {
-				// Highlighting is optional; activity loading must still succeed.
-			}
+				localStorage.setItem(accountKey("seen"), JSON.stringify([...new Set(ids.map(String))]));
+			} catch { /* Highlighting is optional. */ }
 		}
 
 		function namesFromList(list) {
@@ -5145,7 +5100,9 @@
 		function closeDialogWithAnimation(dialog, afterClose) {
 			if (!dialog.open || dialog.classList.contains("closing")) return;
 			dialog.classList.add("closing");
+			const epoch = authEpoch;
 			window.setTimeout(() => {
+				if (epoch !== authEpoch) return;
 				if (typeof dialog.close === "function") dialog.close();
 				else dialog.removeAttribute("open");
 				dialog.classList.remove("closing");
@@ -5643,7 +5600,9 @@
 				return;
 			}
 			if (!state.scrollTargetClamped) return;
+			const epoch = authEpoch;
 			window.requestAnimationFrame(() => {
+				if (epoch !== authEpoch) return;
 				const details = activityDetailsElement(activityId);
 				if (!details?.open) return;
 				followClampedSummary(details);
@@ -5654,7 +5613,9 @@
 			if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
 			const activityId = details.dataset.activityId;
 			const startedAt = performance.now();
+			const epoch = authEpoch;
 			const follow = (now) => {
+				if (epoch !== authEpoch) return;
 				const current = activityDetailsElement(activityId);
 				if (!current?.open) return;
 				if (!centerExpandedSummary(current, "auto")) {
@@ -5815,7 +5776,11 @@
 			if (file.size > 20 * 1024 * 1024) {
 				throw new Error("JSON文件超过20MB");
 			}
-			const payload = JSON.parse((await file.text()).replace(/^\uFEFF/, ""));
+			const epoch = authEpoch;
+			if (!accountScope) throw new Error("请先登录");
+			const text = await file.text();
+			assertCurrentAuth(epoch);
+			const payload = JSON.parse(text.replace(/^\uFEFF/, ""));
 			const imported = Array.isArray(payload) ? payload : payload?.activities;
 			if (!Array.isArray(imported) || imported.length > 10000) {
 				throw new Error("不是有效的活动JSON");
@@ -5849,6 +5814,7 @@
 					signQrText,
 					signOutQrText,
 					isFavorite,
+					registered,
 					...activity
 				} = item;
 				if ("attachments" in activity) {
@@ -5860,18 +5826,17 @@
 				const merged = {
 					...existingRow,
 					...activity,
-					registered: Boolean(existingRow?.registered || activity.registered)
+					registered: Boolean(existingRow?.registered)
 				};
 				rows.set(id, merged);
 				if (detailLoaded === true) {
-					const detail = { ...existingDetail, ...activity };
+					const detail = { ...existingDetail, ...activity, registered: Boolean(existingRow?.registered) };
 					["organizerNames", "attachments", "collegeList", "gradeList", "organizationList", "announcements"]
 						.forEach((field) => {
 							if (!Array.isArray(detail[field])) detail[field] = [];
 						});
 					details.set(id, detail);
 				}
-				if (isFavorite) state.favoriteIds.add(id);
 				if (existingIds.has(id)) updated += 1;
 				else added += 1;
 				existingIds.add(id);
@@ -6337,32 +6302,18 @@
 				token = token.slice(1, -1);
 			}
 			if (/^bearer\s+/i.test(token)) token = token.replace(/^bearer\s+/i, "");
-			setLoginMessage("");
-			elements.tokenLoginButton.disabled = true;
-			try {
-				saveToken(token);
-				await enterApp();
-			} catch (error) {
-				setLoginMessage(error.message || "Token登录失败");
-			} finally {
-				elements.tokenLoginButton.disabled = false;
-			}
+			await authenticate(() => token);
 		});
 
 		elements.togglePassword.addEventListener("click", togglePasswordVisibility);
 		elements.rememberLogin.addEventListener("change", () => {
-			saveRememberedLogin(
-				elements.accountInput.value.trim(),
-				"",
-				elements.rememberLogin.checked
-			);
+			saveRememberedAccount(elements.accountInput.value.trim(), elements.rememberLogin.checked);
 		});
 
 		elements.accountButton.addEventListener("click", () => {
 			if (!state.isLogin || !state.token) return;
 			if (confirm("确定退出登录？")) {
-				clearToken();
-				showLogin();
+				logout();
 			}
 		});
 
@@ -6373,15 +6324,19 @@
 		elements.importInput.addEventListener("change", async () => {
 			const file = elements.importInput.files?.[0];
 			if (!file) return;
+			const epoch = authEpoch;
 			elements.importButton.disabled = true;
 			try {
 				const result = await importActivitiesFile(file);
+				if (epoch !== authEpoch) return;
 				toast(`导入完成：新增${result.added}，更新${result.updated}，跳过${result.skipped}`);
 			} catch (error) {
-				toast(error.message || "JSON导入失败");
+				if (epoch === authEpoch) toast(error.message || "JSON导入失败");
 			} finally {
-				elements.importButton.disabled = false;
-				elements.importInput.value = "";
+				if (epoch === authEpoch) {
+					elements.importButton.disabled = false;
+					elements.importInput.value = "";
+				}
 			}
 		});
 		elements.icsImportButton.addEventListener("click", () => {
@@ -6391,15 +6346,17 @@
 		elements.icsInput.addEventListener("change", async () => {
 			const file = elements.icsInput.files?.[0];
 			if (!file) return;
+			const epoch = authEpoch;
 			elements.icsImportButton.disabled = true;
 			try {
 				await importIcsFile(file);
+				if (epoch !== authEpoch) return;
 				toast(`已添加${state.scheduleEvents.length}条日程安排`);
 			} catch (error) {
-				toast(error.message || "日历文件读取失败");
+				if (epoch === authEpoch) toast(error.message || "日历文件读取失败");
 			} finally {
-				elements.icsImportButton.disabled = false;
-				elements.icsInput.value = "";
+				if (epoch === authEpoch) elements.icsImportButton.disabled = false;
+				if (epoch === authEpoch) elements.icsInput.value = "";
 			}
 		});
 		elements.icsClearButton.addEventListener("click", clearIcsSchedule);
@@ -6418,53 +6375,47 @@
 			const delay = reference
 				? Math.max(0, UPDATE_INTERVAL - (Date.now() - reference))
 				: UPDATE_INTERVAL;
-			autoUpdateTimer = window.setTimeout(runAutoUpdate, delay);
+			const epoch = authEpoch;
+			autoUpdateTimer = window.setTimeout(() => {
+				if (epoch === authEpoch) runAutoUpdate();
+			}, delay);
 		}
 
 		async function runAutoUpdate() {
-			if (!autoUpdateEnabled) return;
+			if (!autoUpdateEnabled || !state.isLogin || !accountScope) return;
+			const epoch = authEpoch;
 			if (state.loading) {
-				autoUpdateTimer = window.setTimeout(runAutoUpdate, 60 * 1000);
+				autoUpdateTimer = window.setTimeout(() => {
+					if (epoch === authEpoch) runAutoUpdate();
+				}, 60 * 1000);
 				return;
 			}
 			lastAutoUpdateAttemptAt = Date.now();
-			if (!state.isLogin || !state.token) {
-				const authenticated = await ensureSessionForLazyRequest();
-				if (!authenticated) {
-					scheduleAutoUpdate();
-					return;
-				}
-			}
 			await loadActivities(true);
-			if (autoUpdateEnabled) scheduleAutoUpdate();
+			if (epoch === authEpoch && autoUpdateEnabled) scheduleAutoUpdate();
 		}
 
 		function startAutoUpdate() {
+			if (!state.isLogin || !accountScope) return;
 			autoUpdateEnabled = true;
 			scheduleAutoUpdate();
 		}
 
 		async function updateActivitiesFromUser() {
 			if (state.loading) return;
+			const epoch = authEpoch;
 			const now = Date.now();
 			if (lastManualRefreshAt && now - lastManualRefreshAt < 20 * 1000) {
 				window.alert("请慢点刷新！活动列表已有本地缓存，频繁刷新会增加服务器压力");
 			}
 			lastManualRefreshAt = now;
-			if (!state.isLogin || !state.token) {
-				if (!rememberedCredentials()) {
-					showLogin("请登录后更新活动");
-					return;
-				}
-				applyRememberedLoginForm();
-				const success = await loginWithForm({ loadAfterLogin: false });
-				if (!success || !state.isLogin) {
-					toast("登录失败，未能更新活动");
-					return;
-				}
+			if (!state.isLogin || !accountScope) {
+				showLogin("请登录后更新活动");
+				return;
 			}
 			state.announcementErrors.clear();
 			await loadActivities(true);
+			if (epoch !== authEpoch) return;
 			if (state.isLogin && state.token) {
 				lastAutoUpdateAttemptAt = Date.now();
 				scheduleAutoUpdate();
@@ -6645,7 +6596,9 @@
 				state.openIds.add(details.dataset.activityId);
 				hydrateCardDetails(details);
 			}
+			const epoch = authEpoch;
 			requestAnimationFrame(() => {
+				if (epoch !== authEpoch) return;
 				if (details.open) {
 					details.classList.remove("no-details-transition");
 					state.openIds.add(details.dataset.activityId);
@@ -6738,7 +6691,9 @@
 				state.openIds.add(id);
 				hydrateCardDetails(details);
 			}
+			const epoch = authEpoch;
 			requestAnimationFrame(() => {
+				if (epoch !== authEpoch) return;
 				const current = activityDetailsElement(id);
 				if (current?.open) {
 					current.classList.remove("no-details-transition");
@@ -6766,9 +6721,10 @@
 			if (!link || /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) return;
 			event.preventDefault();
 			const group = link.dataset.qqGroup;
+			const epoch = authEpoch;
 			void copyText(group).then(
-				() => toast(`群号${group}已复制，请在QQ中搜索`),
-				() => toast(`QQ群号：${group}`)
+				() => { if (epoch === authEpoch) toast(`群号${group}已复制，请在QQ中搜索`); },
+				() => { if (epoch === authEpoch) toast(`QQ群号：${group}`); }
 			);
 		});
 
@@ -6801,29 +6757,12 @@
 		});
 
 		async function boot() {
-			applyRememberedLoginForm();
-			const cachedPreview = readLatestActivityCache();
-			if (cachedPreview) {
-				showCachedActivityPreview(cachedPreview);
-				return;
-			}
+			migrateLegacyStorage();
 			const savedToken = readStoredToken();
-			if (savedToken && rememberedLoginEnabled()) {
-				state.token = savedToken;
-				try {
-					const entered = await enterApp();
-					if (!entered) showLogin("登录已失效，请重新登录");
-				} catch {
-					showLogin("无法恢复上次登录，请重新登录");
-				}
-			} else if (rememberedCredentials()) {
-				await loginWithForm();
-			} else {
-				showLogin();
-			}
+			if (savedToken) await authenticate(() => savedToken);
+			else showLogin();
 		}
 
-		loadCachedIcs();
 		startTextSpacingNormalization();
 		boot();
 	</script>
