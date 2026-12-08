@@ -2233,7 +2233,7 @@
 							<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"></path>
 							<path d="m9 12 2 2 4-4"></path>
 						</svg>
-						<span>账号密码仅用于登录官网拉取活动。勾选“记住账号（不保存密码）”时，仅账号保存在本机浏览器；密码不保存。</span>
+						<span>账号密码用于登录官网拉取活动。启用记住密码后，密码将以明文保存在本机浏览器并用于自动登录；请勿在公共或共享设备启用。</span>
 					</div>
 					<form id="loginForm">
 						<div class="field">
@@ -2265,7 +2265,7 @@
 						</div>
 						<label class="login-remember">
 							<input id="rememberLogin" type="checkbox">
-							记住账号（不保存密码）
+							记住密码并自动登录（明文保存在本机，仅限私人设备）
 						</label>
 						<p class="login-help">忘记密码请去官网修改；请勿频繁输入错误密码，否则会被官方冻结30分钟</p>
 						<button id="loginButton" class="primary-button" type="submit">登录并加载活动</button>
@@ -2695,6 +2695,7 @@
 		const NETWORK_ERROR_MESSAGE = "活动更新失败，请检查网络连接";
 		const SCHOOL_CODE = "10710";
 		const TOKEN_KEY = "ca-activity-filter-token-v1";
+		const TOKEN_OWNER_KEY = "ca-activity-filter-token-owner-v2";
 		const LOGIN_CREDENTIALS_KEY = "ca-activity-filter-login-credentials-v1";
 		const CACHE_KEY = "ca-activity-filter-cache-v2";
 		const FAVORITES_KEY = "ca-activity-filter-favorites-v1";
@@ -2812,6 +2813,7 @@
 		let authEpoch = 0;
 		let authController = new AbortController();
 		let accountScope = null;
+		let recoveryEpoch = -1;
 
 		const $ = (id) => document.getElementById(id);
 		const elements = {
@@ -3750,18 +3752,8 @@
 
 		function migrateLegacyStorage() {
 			// Legacy snapshots have no trustworthy ownership binding. Never restore them.
-			try {
-				const raw = localStorage.getItem(LOGIN_CREDENTIALS_KEY);
-				if (raw !== null) {
-					localStorage.removeItem(LOGIN_CREDENTIALS_KEY);
-					try {
-						const saved = JSON.parse(raw);
-						if (saved?.enabled === true && typeof saved.account === "string") {
-							saveRememberedAccount(saved.account, true);
-						}
-					} catch { /* Invalid legacy credentials are discarded. */ }
-				}
-			} catch { /* Do not restore credentials from unavailable storage. */ }
+			// Preserve valid opt-in legacy credentials for compatibility; discard malformed entries.
+			if (!rememberedCredentials()) removeStorage(() => localStorage, LOGIN_CREDENTIALS_KEY);
 			for (const key of [TOKEN_KEY, FAVORITES_KEY, ICS_CACHE_KEY, CACHE_KEY]) {
 				removeStorage(() => localStorage, key);
 			}
@@ -3778,17 +3770,36 @@
 			}
 		}
 
-		function saveRememberedAccount(account, enabled) {
+		function rememberedCredentials() {
 			try {
-				if (enabled && account) localStorage.setItem(REMEMBERED_ACCOUNT_KEY, account);
-				else localStorage.removeItem(REMEMBERED_ACCOUNT_KEY);
-			} catch { /* Remembering an account is optional. */ }
+				const saved = JSON.parse(localStorage.getItem(LOGIN_CREDENTIALS_KEY) || "null");
+				if (saved?.enabled === true && typeof saved.account === "string" && saved.account.trim() &&
+					typeof saved.password === "string" && saved.password) {
+					return { account: saved.account, password: saved.password, owner: saved.owner || null };
+				}
+			} catch { /* Optional storage. */ }
+			return null;
+		}
+
+		function forgetRememberedLogin() {
+			removeStorage(() => localStorage, LOGIN_CREDENTIALS_KEY);
+			removeStorage(() => localStorage, REMEMBERED_ACCOUNT_KEY);
+		}
+
+		function saveRememberedLogin(account, password) {
+			if (!accountScope) return;
+			try {
+				// Compatibility exception: the opted-in password is readable by scripts on this origin.
+				localStorage.setItem(LOGIN_CREDENTIALS_KEY, JSON.stringify({ enabled: true, account, password, owner: accountScope }));
+				localStorage.removeItem(REMEMBERED_ACCOUNT_KEY);
+			} catch { /* A blocked storage area must not prevent login. */ }
 		}
 
 		function applyRememberedLoginForm() {
-			let account = "";
-			try { account = localStorage.getItem(REMEMBERED_ACCOUNT_KEY) || ""; } catch { /* Optional. */ }
-			elements.rememberLogin.checked = Boolean(account);
+			const saved = rememberedCredentials();
+			let account = saved?.account || "";
+			try { if (!account) account = localStorage.getItem(REMEMBERED_ACCOUNT_KEY) || ""; } catch { /* Optional. */ }
+			elements.rememberLogin.checked = Boolean(saved);
 			elements.accountInput.value = account;
 			elements.passwordInput.value = "";
 		}
@@ -3904,10 +3915,12 @@
 			elements.welcomeLine.textContent = [name, college].filter(Boolean).join(" · ");
 		}
 
-		async function enterApp({ loadAfterLogin = true } = {}) {
+		async function enterApp({ loadAfterLogin = true, force = false, expectedScope = null, onIdentity } = {}) {
 			const epoch = authEpoch;
 			await loadUser();
 			assertCurrentAuth(epoch);
+			if (expectedScope && expectedScope !== accountScope) throw new Error("登录账号已变化，请手动登录");
+			onIdentity?.();
 			state.isLogin = true;
 			saveToken(state.token);
 			state.favoriteIds = loadFavoriteIds();
@@ -3918,7 +3931,7 @@
 			renderUserIdentity(state.user, true);
 			setLoginMessage("");
 			render();
-			if (loadAfterLogin) await loadActivities();
+			if (loadAfterLogin) await loadActivities(force);
 			if (epoch !== authEpoch) return false;
 			startAutoUpdate();
 			return true;
@@ -3927,6 +3940,7 @@
 		async function authenticate(getToken, account = "", remember = false, options = {}) {
 			showLogin();
 			const epoch = authEpoch;
+			if (options.automatic) recoveryEpoch = epoch;
 			if (account) elements.accountInput.value = account;
 			elements.rememberLogin.checked = remember;
 			elements.loginButton.disabled = true;
@@ -3936,14 +3950,16 @@
 				const token = await getToken(authController.signal);
 				assertCurrentAuth(epoch);
 				state.token = token;
-				const entered = await enterApp(options);
-				if (entered && account) saveRememberedAccount(account, remember);
-				return entered;
+				return await enterApp(options);
 			} catch (error) {
-				if (epoch === authEpoch) showLogin(error.message || "登录失败，请稍后重试");
+				if (epoch === authEpoch) {
+					if (error.authExpired && options.fallback) return authenticateRemembered(options.fallback);
+					showLogin(error.message || "登录失败，请稍后重试");
+				}
 				return false;
 			} finally {
 				if (epoch === authEpoch) resetLoginButtons();
+				if (recoveryEpoch === epoch) recoveryEpoch = -1;
 			}
 		}
 
@@ -3957,7 +3973,10 @@
 			const account = elements.accountInput.value.trim();
 			const password = elements.passwordInput.value;
 			const remember = elements.rememberLogin.checked;
-			return authenticate((signal) => loginWithPassword(account, password, signal), account, remember, { loadAfterLogin });
+			forgetRememberedLogin();
+			return authenticate((signal) => loginWithPassword(account, password, signal), account, remember, {
+				loadAfterLogin, onIdentity: remember ? () => saveRememberedLogin(account, password) : undefined
+			});
 		}
 
 		async function loadUser() {
@@ -3968,13 +3987,26 @@
 			state.user = { ...user, hourUnit: user.hourUnit || "积分" };
 		}
 
+		async function authenticateRemembered(saved, force = false) {
+			return authenticate((signal) => loginWithPassword(saved.account, saved.password, signal), saved.account, true, {
+				automatic: true, force, expectedScope: saved.owner,
+				onIdentity: () => saveRememberedLogin(saved.account, saved.password)
+			});
+		}
+
 		function handleAuthExpired() {
+			const saved = rememberedCredentials();
+			// Only the verified current account may recover; one attempt per expiry.
+			if (state.isLogin && accountScope && saved?.owner === accountScope && recoveryEpoch !== authEpoch) {
+				void authenticateRemembered(saved, true);
+				return;
+			}
 			showLogin("登录已失效，请重新登录");
 		}
 
 		function logout() {
-			// Explicit logout also forgets the account hint; expiry does not.
-			saveRememberedAccount("", false);
+			// Explicit logout forgets credentials; expiry does not.
+			forgetRememberedLogin();
 			showLogin("已退出登录");
 		}
 
@@ -4051,6 +4083,7 @@
 			state.token = token;
 			try {
 				sessionStorage.setItem(TOKEN_KEY, token);
+				sessionStorage.setItem(TOKEN_OWNER_KEY, accountScope);
 			} catch {
 				toast("浏览器不允许保存登录状态，本次仍可使用");
 			}
@@ -4064,6 +4097,7 @@
 		function clearToken() {
 			state.token = "";
 			removeStorage(() => sessionStorage, TOKEN_KEY);
+			removeStorage(() => sessionStorage, TOKEN_OWNER_KEY);
 			removeStorage(() => localStorage, TOKEN_KEY);
 			removeStorage(() => sessionStorage, CACHE_KEY);
 		}
@@ -6302,12 +6336,13 @@
 				token = token.slice(1, -1);
 			}
 			if (/^bearer\s+/i.test(token)) token = token.replace(/^bearer\s+/i, "");
+			forgetRememberedLogin();
 			await authenticate(() => token);
 		});
 
 		elements.togglePassword.addEventListener("click", togglePasswordVisibility);
 		elements.rememberLogin.addEventListener("change", () => {
-			saveRememberedAccount(elements.accountInput.value.trim(), elements.rememberLogin.checked);
+			if (!elements.rememberLogin.checked) forgetRememberedLogin();
 		});
 
 		elements.accountButton.addEventListener("click", () => {
@@ -6759,7 +6794,21 @@
 		async function boot() {
 			migrateLegacyStorage();
 			const savedToken = readStoredToken();
-			if (savedToken) await authenticate(() => savedToken);
+			const saved = rememberedCredentials();
+			let tokenOwner = null;
+			try { tokenOwner = sessionStorage.getItem(TOKEN_OWNER_KEY); } catch { /* Optional. */ }
+			if (savedToken) {
+				const fallback = saved?.owner && saved.owner === tokenOwner ? saved : null;
+				await authenticate(() => savedToken, "", Boolean(fallback || (saved && !saved.owner)), {
+					expectedScope: tokenOwner, fallback,
+					onIdentity: () => {
+						if (saved && !saved.owner) {
+							if (String(state.user.code ?? "") === saved.account) saveRememberedLogin(saved.account, saved.password);
+							else forgetRememberedLogin();
+						}
+					}
+				});
+			} else if (saved) await authenticateRemembered(saved);
 			else showLogin();
 		}
 
